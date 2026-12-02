@@ -1,0 +1,19 @@
+# Whisper model (190 MB). Download it yourself, see README.
+models/
+*.bin
+
+# whisper.cpp prebuilt programs and NVIDIA libraries (up to 1.3 GB, files over GitHub's 100 MB limit).
+whisper/
+whisper-gpu/
+
+# Secrets, in case you ever add a .env file
+.env
+.env.*
+
+# Editor and OS clutter
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+*.log

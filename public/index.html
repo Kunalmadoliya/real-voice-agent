@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice Agent</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="app">
+    <header class="top">
+      <h1>Say something.</h1>
+      <p class="sub">Talk in English or Hinglish. When you stop, the assistant replies.</p>
+      <label class="key">
+        <span>OpenAI API key</span>
+        <input id="apiKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false">
+      </label>
+    </header>
+
+    <section class="transcript" id="transcript" aria-live="polite" aria-label="Conversation">
+      <p class="empty" id="empty">Add your API key, press the microphone and start talking.</p>
+      <div id="lines"></div>
+      <p id="pending" class="pending" hidden>Writing…</p>
+    </section>
+
+    <footer class="controls">
+      <button id="mic" class="mic" type="button" aria-pressed="false" aria-label="Start listening">
+        <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true">
+          <path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/>
+        </svg>
+      </button>
+
+      <div class="status">
+        <span id="status">Not listening</span>
+        <select id="mode" aria-label="Transcript style">
+          <option value="hinglish" selected>Hinglish in English letters</option>
+          <option value="english">English only</option>
+          <option value="hindi">Hindi letters</option>
+          <option value="auto">Detect language automatically</option>
+        </select>
+      </div>
+
+      <div class="actions">
+        <button id="copy" type="button" class="ghost">Copy</button>
+        <button id="clear" type="button" class="ghost">New conversation</button>
+      </div>
+    </footer>
+
+    <p class="error" id="error" role="alert" hidden></p>
+  </main>
+
+  <script src="script.js"></script>
+</body>
+</html>
