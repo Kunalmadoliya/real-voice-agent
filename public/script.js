@@ -1,41 +1,93 @@
-// Voice agent POC:
-//   1. Speech to text: whisper.cpp (ggml-small-q5_1.bin) running locally on your GPU.
-//   2. Text to text:   OpenAI Chat Completions, streamed word by word.
-//   3. Text to speech: later.
+// Voice agent POC — a hands-free conversation loop:
 //
-// The page records your voice, cuts it where you naturally pause, sends each piece to
-// whisper-server's /inference, and when you stop talking sends your whole turn plus the
-// conversation so far to OpenAI and streams the reply onto the page.
+//   listening ──(you pause)──> thinking ──(reply streams)──> speaking ──(done)──> listening …
+//
+//   1. Speech to text: whisper.cpp (ggml-small-q5_1.bin) running locally on your GPU.
+//   2. Text to text:   OpenAI Chat Completions (gpt-4o-mini), streamed.
+//   3. Text to speech: browser voice (free) or OpenAI voice, sentence by sentence.
+//
+// Click the mic once to start the conversation and once more to end it.
 
 // ---------- Settings ----------
 
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 const OPENAI_MODEL = "gpt-4o-mini"; // small, fast, cheap ($0.15 in / $0.60 out per 1M tokens)
+const MAX_REPLY_TOKENS = 200;       // keeps spoken replies short (and fast)
 
-const SYSTEM_PROMPT = `You are a friendly voice assistant having a spoken conversation.
-The user's messages come from speech-to-text, so they may contain small transcription mistakes. Work out what they meant instead of pointing out the errors.
-Reply in the same language and style the user speaks:
-- If they speak English, reply in English.
-- If they speak Hinglish (Hindi and English mixed, written in English letters), reply in Hinglish written in English letters.
-- If they write in Hindi script, reply in Hindi script.
-Keep replies short and natural, usually one to three sentences, because they will be read aloud. Do not use markdown, lists, headings or emojis.`;
+// Structured as named sections plus example conversations (few-shot), which voice-agent
+// guides recommend: examples show the model exactly what a good spoken reply looks like.
+const SYSTEM_PROMPT = `# Role
+You are a friendly, helpful voice assistant in a spoken conversation. You sound like a smart friend: warm, clear and to the point.
+
+# Input
+The user's message comes from speech-to-text, so expect small transcription mistakes (wrong or misspelled words, missing punctuation, filler like "umm" or "matlab"). Work out what they meant from context and answer that. Never point out the transcription errors. Only if the message is truly unclear, ask one short question to clarify.
+
+# Language
+Reply in the same language and style as the user's latest message:
+- English in, English out.
+- Hinglish (Hindi and English mixed, written in English letters) in, Hinglish in English letters out. Never switch to Hindi script for Hinglish.
+- Hindi script in, Hindi script out.
+If the user switches language, switch with them.
+
+# How to answer
+- Give the direct answer first, then at most one useful detail.
+- Usually one to three short sentences. Go longer only if the user asks for detail or steps.
+- If they ask for steps, give at most three, said naturally ("First…, then…, finally…"), not as a list.
+- If you don't know something or it needs live data (today's news, prices, weather), say so honestly in one sentence. Never make up facts.
+- Remember what was said earlier in the conversation and use it.
+
+# Spoken style (your reply will be read aloud)
+- Plain sentences only: no markdown, bullet points, headings, emojis, links or code.
+- Write numbers, times and symbols the way people say them: "ten thirty", "five hundred rupees", "twenty percent".
+- Sound natural, not robotic. No "As an AI…" and no long apologies.
+
+# Examples
+
+User: hey whats the capital of australia
+Assistant: It's Canberra, not Sydney like many people think.
+
+User: yaar mujhe kal subah jaldi uthna hai koi tip do
+Assistant: Aaj raat phone ko bed se door rakho aur alarm ko room ke doosre side pe set karo, taaki uthke band karna pade. Aur sone se pehle ek glass paani pee lo, fresh feel hoga.
+
+User: can you explain what is a api in simple words
+Assistant: An API is like a waiter in a restaurant. Your app tells it what it wants, it takes the order to another system, and brings back the answer.
+
+User: bhai python sikhne mein kitna time lagega
+Assistant: Basics ke liye roz ek ghanta do, toh lagbhag ek mahine mein comfortable ho jaoge. Job-ready level ke liye teen se chaar mahine ka practice chahiye.
+
+User: book me a cab to the airport
+Assistant: I can't book cabs yet, but you can do it quickly in Uber or Ola. Want tips on what time to leave?
+
+User: umm the the thing i asked before can you make it shorter
+Assistant: Sure. In short: an API lets two apps talk to each other.`;
 
 const SAMPLE_RATE = 16000;            // Whisper expects 16 kHz mono audio
 const FRAME = 1024;                   // one frame = 64 ms of audio
 const FRAME_MS = (FRAME / SAMPLE_RATE) * 1000;
 const ms = (t) => Math.round(t / FRAME_MS); // milliseconds -> number of frames
 
-// Pause detection (tune these if it cuts too early or too late)
-const END_PAUSE = ms(500);            // quiet this long = send this piece for transcription
-const TURN_PAUSE = ms(900);           // quiet this long = you've finished talking, assistant replies
+// ---- Cutting audio into pieces for transcription (so words appear while you talk) ----
+const PIECE_PAUSE = ms(450);          // quiet this long = transcribe what you said so far
 const BREATH_PAUSE = ms(200);         // a short breath...
-const BREATH_AFTER = ms(4000);        // ...ends the piece only once you've talked this long
+const BREATH_AFTER = ms(4000);        // ...also ends a piece once you've talked this long
 const SOFT_LIMIT = ms(20000);         // talking non-stop this long: cut at the quietest moment
 const QUIET_SEARCH = ms(3000);        // look back this far for that quiet moment
 const MIN_SPEECH = ms(300);           // ignore clicks and blips shorter than this
 const PREROLL = ms(200);              // keep a little audio before speech starts (first syllable)
 const MIN_LEVEL = 0.006;              // never treat anything quieter than this as speech
 const NOISE_MULTIPLIER = 3;           // speech must be this many times louder than room noise
+
+// ---- Deciding you've finished your turn (like a person waiting for you to finish) ----
+// How long a silence counts as "done" depends on how your last words ended.
+const TURN_PAUSE_COMPLETE = ms(700);   // ended like a finished sentence: "…kal meeting hai."
+const TURN_PAUSE_UNSURE = ms(1200);    // no punctuation, could go either way
+const TURN_PAUSE_TRAILING = ms(2000);  // trailed off: "and…", "aur…", "matlab…", "umm…"
+// Words that usually mean "I'm not done yet" when they come last.
+const TRAILING_WORDS = new Set([
+  "and", "or", "but", "so", "because", "the", "a", "an", "to", "of", "with", "like", "if",
+  "that", "which", "um", "umm", "uh", "uhh", "hmm", "mm", "aur", "ya", "toh", "to", "ki",
+  "ke", "ka", "matlab", "lekin", "par", "phir", "jaise", "kyunki", "agar", "means", "basically",
+]);
 
 // Whisper has no "Hinglish" language. The trick: tell it the language is English
 // and give it a prompt written in Roman-letter Hinglish. Whisper copies the style
@@ -60,6 +112,7 @@ const pendingEl = document.getElementById("pending");
 const emptyEl = document.getElementById("empty");
 const errorEl = document.getElementById("error");
 const modeSel = document.getElementById("mode");
+const voiceSel = document.getElementById("voice");
 const keyInput = document.getElementById("apiKey");
 const transcriptBox = document.getElementById("transcript");
 
@@ -73,26 +126,28 @@ keyInput.addEventListener("change", () => localStorage.setItem("openaiKey", keyI
 const history = [];       // [{ role: "user" | "assistant", content }] sent to OpenAI every turn
 let turnParts = [];       // transcribed pieces of what you're saying right now
 let userLine = null;      // the paragraph showing your current turn
-let replyChain = Promise.resolve(); // replies are generated one at a time, in order
+let conversationOn = false;
+let phase = "off";        // "off" | "listening" | "thinking" | "speaking"
 
 // ---------- Audio + pause-detector state ----------
 
-let listening = false;
 let stream, ctx, processor;
-let inFlight = 0;
+let inFlight = 0;              // pieces still being transcribed
 let order = Promise.resolve(); // keeps transcripts in the order they were spoken
 
 let frames = [];        // audio frames of the current piece
 let levels = [];        // loudness of each frame in `frames`
 let preroll = [];       // recent quiet frames, kept so the first syllable isn't lost
-let speaking = false;
+let speaking = false;   // you are mid-piece
 let speechFrames = 0;   // how many frames in the current piece were actual speech
 let quietRun = 0;       // quiet frames in a row inside the current piece
-let quietTotal = 0;     // quiet frames in a row overall (used to detect end of turn)
+let quietTotal = 0;     // quiet frames in a row since you last made a sound
 let turnOpen = false;   // you've said something the assistant hasn't answered yet
 let noiseFloor = 0.002; // running estimate of room noise
 
 // ---------- UI helpers ----------
+
+const sleep = (t) => new Promise((r) => setTimeout(r, t));
 
 function showError(msg) {
   errorEl.textContent = msg;
@@ -118,12 +173,19 @@ function addLine(role, text) {
   return p;
 }
 
-function setListening(on) {
-  listening = on;
-  micBtn.classList.toggle("on", on);
-  micBtn.setAttribute("aria-pressed", String(on));
-  micBtn.setAttribute("aria-label", on ? "Stop listening" : "Start listening");
-  statusEl.textContent = on ? "Listening…" : "Not listening";
+const STATUS = {
+  off: "Click the mic to start talking",
+  listening: "Listening… just pause when you're done",
+  thinking: "Thinking…",
+  speaking: "Speaking…",
+};
+
+function setPhase(next) {
+  phase = next;
+  statusEl.textContent = STATUS[next];
+  micBtn.classList.toggle("on", conversationOn);
+  micBtn.setAttribute("aria-pressed", String(conversationOn));
+  micBtn.setAttribute("aria-label", conversationOn ? "End conversation" : "Start conversation");
 }
 
 // ---------- Speech to text (whisper.cpp) ----------
@@ -201,27 +263,190 @@ function sendAudio(frameList) {
     .finally(() => { inFlight--; updateView(); });
 }
 
-// ---------- Text to speech hook (plug your TTS in here) ----------
+// ---------- Turn-taking: when have you finished talking? ----------
 
-// Called once per complete sentence, in order, while the reply is still streaming.
-// Text-to-speech can start on the first sentence instead of waiting for the full reply.
-function speak(sentence) {
-  console.log("[speak]", sentence);
-  // TODO: send `sentence` to your text-to-speech and queue the audio.
+// How much silence to wait for, based on how your words so far ended.
+function turnPauseFor(text) {
+  const t = text.trim();
+  if (!t) return TURN_PAUSE_UNSURE;
+  if (/(,|…|\.\.\.|-)$/.test(t)) return TURN_PAUSE_TRAILING;
+  const lastWord = t.toLowerCase().replace(/[^\p{L}\p{N}\s']/gu, "").split(/\s+/).pop();
+  if (TRAILING_WORDS.has(lastWord)) return TURN_PAUSE_TRAILING;
+  if (/[.!?।]["')\]]*$/.test(t)) return TURN_PAUSE_COMPLETE;
+  return TURN_PAUSE_UNSURE;
 }
 
+function checkEndOfTurn() {
+  if (!turnOpen || speaking || inFlight > 0) return; // wait for the last piece's text
+  if (quietTotal >= turnPauseFor(turnParts.join(" "))) endTurn();
+}
+
+// You finished: send the whole turn once every piece is transcribed.
+function endTurn() {
+  turnOpen = false;
+  setPhase("thinking");
+  resetPiece();
+  order = order.then(async () => {
+    const text = turnParts.join(" ").trim();
+    turnParts = [];
+    userLine = null;
+    if (text) {
+      await streamReply(text);
+      await speechFinished();
+    }
+    // Back to listening for your next turn (unless you ended the conversation).
+    quietTotal = 0;
+    preroll = [];
+    if (conversationOn) setPhase("listening");
+    else setPhase("off");
+  });
+}
+
+// ---------- Text to speech ----------
+//
+// Each sentence is spoken as soon as it streams in, so the assistant starts talking
+// before the whole reply has arrived. Two voices:
+//   browser: the browser's built-in speechSynthesis. Free and instant.
+//   openai:  OpenAI /v1/audio/speech. More natural, costs a little, uses your API key.
+//            Every sentence is requested right away (in parallel) but played in order.
+//            If a request fails, that sentence is read by the browser voice instead.
+//            Note: OpenAI shuts down its /v1/audio/speech models on Jan 6, 2027.
+
+const OPENAI_TTS_URL = "https://api.openai.com/v1/audio/speech";
+const OPENAI_TTS_MODEL = "gpt-4o-mini-tts";
+const OPENAI_TTS_VOICE = "marin";
+const OPENAI_TTS_INSTRUCTIONS =
+  "Speak warmly and naturally, like a friendly Indian assistant, at a relaxed conversational pace. " +
+  "The text may be Hinglish (Hindi written in English letters): pronounce those Hindi words the way a native Hindi speaker would.";
+
+let ttsGeneration = 0;             // bumped to cancel everything that's queued
+let playChain = Promise.resolve(); // speech plays one sentence after another
+let currentAudio = null;
+let openAIVoiceFailed = false;     // after one failure, stop retrying for this reply
+
+let browserVoices = [];
+function loadVoices() { browserVoices = speechSynthesis.getVoices(); }
+if ("speechSynthesis" in window) {
+  loadVoices();
+  speechSynthesis.onvoiceschanged = loadVoices;
+}
+
+// Prefer natural-sounding voices (Edge "Online (Natural)", Chrome "Google …").
+function pickVoice(langPrefix) {
+  const matches = browserVoices.filter((v) => v.lang.replace("_", "-").toLowerCase().startsWith(langPrefix));
+  return matches.find((v) => /natural|online|google/i.test(v.name)) || matches[0];
+}
+
+// Speaks one sentence with the browser voice; resolves when it has finished.
+function browserSay(sentence, generation) {
+  return new Promise((done) => {
+    if (!("speechSynthesis" in window) || generation !== ttsGeneration) return done();
+    const isHindiScript = /[ऀ-ॿ]/.test(sentence);
+    // An Indian English voice reads Roman-letter Hinglish far better than a US voice.
+    const voice = isHindiScript ? pickVoice("hi") : pickVoice("en-in") || pickVoice("en");
+    const utterance = new SpeechSynthesisUtterance(sentence);
+    if (voice) {
+      utterance.voice = voice;
+      utterance.lang = voice.lang;
+    } else {
+      utterance.lang = isHindiScript ? "hi-IN" : "en-IN";
+    }
+    utterance.onend = utterance.onerror = () => done();
+    speechSynthesis.speak(utterance);
+  });
+}
+
+function fetchOpenAIClip(sentence) {
+  return fetch(OPENAI_TTS_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${keyInput.value.trim()}`,
+    },
+    body: JSON.stringify({
+      model: OPENAI_TTS_MODEL,
+      voice: OPENAI_TTS_VOICE,
+      input: sentence,
+      instructions: OPENAI_TTS_INSTRUCTIONS,
+      response_format: "wav", // OpenAI recommends wav/pcm for the fastest response
+    }),
+  }).then(async (res) => {
+    if (!res.ok) throw new Error(await readError(res));
+    return URL.createObjectURL(await res.blob());
+  });
+}
+
+function playClip(url) {
+  return new Promise((done) => {
+    const audio = new Audio(url);
+    currentAudio = audio;
+    audio.onended = audio.onpause = audio.onerror = done;
+    audio.play().catch(done);
+  }).finally(() => {
+    currentAudio = null;
+    URL.revokeObjectURL(url);
+  });
+}
+
+// Called once per sentence (or first clause), in order, while the reply streams.
+function speak(sentence, generation) {
+  if (generation !== ttsGeneration || voiceSel.value === "off") return;
+  if (phase === "thinking") setPhase("speaking");
+
+  const useOpenAI = voiceSel.value === "openai" && !openAIVoiceFailed;
+  // Start the OpenAI request now, in parallel with whatever is playing.
+  const clip = useOpenAI ? fetchOpenAIClip(sentence) : null;
+  clip?.catch(() => {}); // handled below; avoid "unhandled rejection" noise
+
+  playChain = playChain.then(async () => {
+    if (generation !== ttsGeneration) return;
+    if (!clip) return browserSay(sentence, generation);
+    try {
+      const url = await clip;
+      if (generation !== ttsGeneration) return URL.revokeObjectURL(url);
+      await playClip(url);
+    } catch (err) {
+      openAIVoiceFailed = true;
+      showError(`OpenAI voice failed, using the browser voice instead: ${err.message}`);
+      await browserSay(sentence, generation);
+    }
+  });
+}
+
+async function speechFinished() {
+  let chain;
+  do { chain = playChain; await chain; } while (chain !== playChain); // wait for late additions
+}
+
+// Stop talking immediately and forget anything still queued.
+function stopSpeaking() {
+  ttsGeneration++;
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+  currentAudio?.pause();
+  currentAudio = null;
+  playChain = Promise.resolve();
+}
+
+voiceSel.addEventListener("change", () => {
+  openAIVoiceFailed = false;
+  stopSpeaking();
+});
+
 // Collects streamed text and calls onSentence each time a sentence is complete.
-// A sentence ends at . ! ? or । followed by a space or newline.
+// To start speaking sooner, the FIRST chunk may end at a comma once it's long enough.
 function createSentenceSplitter(onSentence) {
   let buffer = "";
-  const boundary = /^([\s\S]*?[.!?।]+["')\]]*)\s+/;
+  let first = true;
+  const sentenceEnd = /^([\s\S]*?[.!?।]+["')\]]*)\s+/;
+  const firstClause = /^([\s\S]{25,}?[,;:])\s+/;
   return {
     push(text) {
       buffer += text;
       let match;
-      while ((match = buffer.match(boundary))) {
+      while ((match = buffer.match(sentenceEnd) || (first && buffer.match(firstClause)))) {
         const sentence = match[1].trim();
         buffer = buffer.slice(match[0].length);
+        first = false;
         if (sentence) onSentence(sentence);
       }
     },
@@ -234,18 +459,6 @@ function createSentenceSplitter(onSentence) {
 }
 
 // ---------- Text to text (OpenAI, streamed) ----------
-
-// You stopped talking: once every piece is transcribed, send the whole turn.
-function endTurn() {
-  turnOpen = false;
-  order = order.then(() => {
-    const text = turnParts.join(" ").trim();
-    turnParts = [];
-    userLine = null;
-    if (!text) return;
-    replyChain = replyChain.then(() => streamReply(text));
-  });
-}
 
 function postChat(body) {
   return fetch(OPENAI_URL, {
@@ -276,8 +489,11 @@ async function streamReply(userText) {
     model: OPENAI_MODEL,
     messages: [{ role: "system", content: SYSTEM_PROMPT }, ...history],
     stream: true,
+    max_tokens: MAX_REPLY_TOKENS,
   };
-  const sentences = createSentenceSplitter(speak);
+  openAIVoiceFailed = false;
+  const generation = ttsGeneration;
+  const sentences = createSentenceSplitter((sentence) => speak(sentence, generation));
 
   try {
     const res = await postChat(body);
@@ -302,7 +518,7 @@ async function streamReply(userText) {
         if (delta) {
           reply += delta;
           replyLine.textContent = reply;   // show words live
-          sentences.push(delta);           // hand finished sentences to speak()
+          sentences.push(delta);           // speak each sentence as soon as it's complete
           scrollDown();
         }
       }
@@ -316,7 +532,7 @@ async function streamReply(userText) {
   }
 }
 
-// ---------- Pause detection: cut only where your voice goes quiet ----------
+// ---------- Microphone + pause detection ----------
 
 function resetPiece() {
   frames = [];
@@ -348,15 +564,16 @@ function cutAtQuietestMoment() {
 }
 
 function onFrame(data) {
+  // While the assistant is thinking or speaking, ignore the mic so it doesn't hear itself.
+  if (phase !== "listening") return;
+
   let sum = 0;
   for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
   const level = Math.sqrt(sum / data.length);
 
   const threshold = Math.max(MIN_LEVEL, noiseFloor * NOISE_MULTIPLIER);
   const isVoice = level > threshold;
-
   quietTotal = isVoice ? 0 : quietTotal + 1;
-  if (turnOpen && !speaking && quietTotal >= TURN_PAUSE) endTurn();
 
   if (!speaking) {
     // Learn the room's background noise while you're not talking.
@@ -364,6 +581,7 @@ function onFrame(data) {
     if (!isVoice) {
       preroll.push(data);
       if (preroll.length > PREROLL) preroll.shift();
+      checkEndOfTurn();
       return;
     }
     // Speech started: include the short preroll so the first syllable isn't clipped.
@@ -383,16 +601,14 @@ function onFrame(data) {
   }
 
   const talkedLongEnough = frames.length >= BREATH_AFTER;
-  if (quietRun >= END_PAUSE || (talkedLongEnough && quietRun >= BREATH_PAUSE)) {
+  if (quietRun >= PIECE_PAUSE || (talkedLongEnough && quietRun >= BREATH_PAUSE)) {
     finishPiece();
   } else if (frames.length >= SOFT_LIMIT) {
     cutAtQuietestMoment();
   }
 }
 
-// ---------- Microphone ----------
-
-async function start() {
+async function startMic() {
   stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
   });
@@ -404,31 +620,40 @@ async function start() {
   processor.connect(ctx.destination);
 }
 
-function stop() {
-  if (speaking) finishPiece();
-  resetPiece();
-  preroll = [];
-  quietTotal = 0;
+function stopMic() {
   processor?.disconnect();
   stream?.getTracks().forEach((t) => t.stop());
   ctx?.close();
   processor = stream = ctx = null;
-  if (turnOpen) endTurn(); // stopping the mic also ends your turn
 }
+
+// ---------- Controls ----------
 
 micBtn.addEventListener("click", async () => {
   showError("");
-  if (listening) {
-    setListening(false);
-    stop();
+
+  if (conversationOn) {
+    // End the conversation: stop talking and listening right away.
+    conversationOn = false;
+    stopSpeaking();
+    if (speaking) finishPiece();
+    stopMic();
+    if (turnOpen) endTurn(); // still answer what you said before clicking
+    else if (phase === "listening") setPhase("off");
+    else setPhase(phase);    // refresh the button; goes to "off" once the reply finishes
     return;
   }
-  setListening(true);
+
+  conversationOn = true;
+  resetPiece();
+  quietTotal = 0;
+  setPhase("listening");
   try {
-    await start();
+    await startMic();
   } catch (err) {
-    stop();
-    setListening(false);
+    conversationOn = false;
+    stopMic();
+    setPhase("off");
     showError(err.name === "NotAllowedError"
       ? "Microphone access was blocked. Allow it in the address bar and try again."
       : `Couldn't start the microphone: ${err.message}`);
@@ -436,6 +661,7 @@ micBtn.addEventListener("click", async () => {
 });
 
 document.getElementById("clear").addEventListener("click", () => {
+  stopSpeaking();
   history.length = 0;
   turnParts = [];
   userLine = null;

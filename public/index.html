@@ -13,7 +13,7 @@
   <main class="app">
     <header class="top">
       <h1>Say something.</h1>
-      <p class="sub">Talk in English or Hinglish. When you stop, the assistant replies.</p>
+      <p class="sub">Click the mic, take your time, and click it again when you've finished. Then the assistant replies.</p>
       <label class="key">
         <span>OpenAI API key</span>
         <input id="apiKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false">
@@ -27,20 +27,27 @@
     </section>
 
     <footer class="controls">
-      <button id="mic" class="mic" type="button" aria-pressed="false" aria-label="Start listening">
+      <button id="mic" class="mic" type="button" aria-pressed="false" aria-label="Start talking">
         <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true">
           <path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/>
         </svg>
       </button>
 
       <div class="status">
-        <span id="status">Not listening</span>
-        <select id="mode" aria-label="Transcript style">
-          <option value="hinglish" selected>Hinglish in English letters</option>
-          <option value="english">English only</option>
-          <option value="hindi">Hindi letters</option>
-          <option value="auto">Detect language automatically</option>
-        </select>
+        <span id="status">Click the mic to talk</span>
+        <div class="selects">
+          <select id="mode" aria-label="Transcript style">
+            <option value="hinglish" selected>Hinglish in English letters</option>
+            <option value="english">English only</option>
+            <option value="hindi">Hindi letters</option>
+            <option value="auto">Detect language automatically</option>
+          </select>
+          <select id="voice" aria-label="Assistant voice">
+            <option value="browser" selected>AI voice: browser (free)</option>
+            <option value="openai">AI voice: OpenAI (natural, paid)</option>
+            <option value="off">Voice off</option>
+          </select>
+        </div>
       </div>
 
       <div class="actions">
