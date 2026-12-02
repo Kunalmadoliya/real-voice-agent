@@ -4,15 +4,27 @@
 //
 //   1. Speech to text: whisper.cpp (ggml-small-q5_1.bin) running locally on your GPU.
 //   2. Text to text:   OpenAI Chat Completions (gpt-4o-mini), streamed.
-//   3. Text to speech: browser voice (free) or OpenAI voice, sentence by sentence.
+//   3. Text to speech: OpenAI gpt-4o-mini-tts, one request per sentence, played as it streams.
 //
-// Click the mic once to start the conversation and once more to end it.
+// Mic button: start the conversation. While the assistant is thinking or speaking, click
+// to interrupt it. While you're talking, click to send right away. Click while it's
+// listening (and you haven't said anything) to end the conversation.
+//
+// Open "Pipeline log" under the page to see every step with timestamps.
 
 // ---------- Settings ----------
 
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 const OPENAI_MODEL = "gpt-4o-mini"; // small, fast, cheap ($0.15 in / $0.60 out per 1M tokens)
 const MAX_REPLY_TOKENS = 200;       // keeps spoken replies short (and fast)
+
+const OPENAI_TTS_URL = "https://api.openai.com/v1/audio/speech";
+const OPENAI_TTS_MODEL = "gpt-4o-mini-tts"; // note: OpenAI shuts this endpoint's models down on Jan 6, 2027
+const OPENAI_TTS_VOICE = "marin";
+const OPENAI_TTS_RATE = 24000;              // "pcm" format = 24 kHz, 16-bit signed, little-endian, mono
+const OPENAI_TTS_INSTRUCTIONS =
+  "Speak warmly and naturally, like a friendly Indian assistant, at a relaxed conversational pace. " +
+  "The text may be Hinglish (Hindi written in English letters): pronounce those Hindi words the way a native Hindi speaker would.";
 
 // Structured as named sections plus example conversations (few-shot), which voice-agent
 // guides recommend: examples show the model exactly what a good spoken reply looks like.
@@ -21,6 +33,7 @@ You are a friendly, helpful voice assistant in a spoken conversation. You sound 
 
 # Input
 The user's message comes from speech-to-text, so expect small transcription mistakes (wrong or misspelled words, missing punctuation, filler like "umm" or "matlab"). Work out what they meant from context and answer that. Never point out the transcription errors. Only if the message is truly unclear, ask one short question to clarify.
+You CAN hear the user: their voice is converted to text for you. Never say you can't hear them.
 
 # Language
 Reply in the same language and style as the user's latest message:
@@ -42,6 +55,9 @@ If the user switches language, switch with them.
 - Sound natural, not robotic. No "As an AI…" and no long apologies.
 
 # Examples
+
+User: hello can you hear me
+Assistant: Yes, I can hear you clearly. What would you like to talk about?
 
 User: hey whats the capital of australia
 Assistant: It's Canberra, not Sydney like many people think.
@@ -112,9 +128,9 @@ const pendingEl = document.getElementById("pending");
 const emptyEl = document.getElementById("empty");
 const errorEl = document.getElementById("error");
 const modeSel = document.getElementById("mode");
-const voiceSel = document.getElementById("voice");
 const keyInput = document.getElementById("apiKey");
 const transcriptBox = document.getElementById("transcript");
+const logEl = document.getElementById("log");
 
 // The key is kept only in this browser (localStorage). Fine for a local POC;
 // never ship a page like this to other people, because they could read the key.
@@ -128,6 +144,7 @@ let turnParts = [];       // transcribed pieces of what you're saying right now
 let userLine = null;      // the paragraph showing your current turn
 let conversationOn = false;
 let phase = "off";        // "off" | "listening" | "thinking" | "speaking"
+let turnId = 0;           // bumped on every new turn and every interruption
 
 // ---------- Audio + pause-detector state ----------
 
@@ -148,10 +165,22 @@ let noiseFloor = 0.002; // running estimate of room noise
 // ---------- UI helpers ----------
 
 const sleep = (t) => new Promise((r) => setTimeout(r, t));
+const secondsSince = (t) => ((performance.now() - t) / 1000).toFixed(1);
+const short = (s) => (s.length > 40 ? `${s.slice(0, 40)}…` : s);
+
+function log(message) {
+  const line = `${(performance.now() / 1000).toFixed(2)}s  ${message}`;
+  console.log(line);
+  logEl.textContent += line + "\n";
+  const lines = logEl.textContent.split("\n");
+  if (lines.length > 300) logEl.textContent = lines.slice(-300).join("\n");
+  logEl.scrollTop = logEl.scrollHeight;
+}
 
 function showError(msg) {
   errorEl.textContent = msg;
   errorEl.hidden = !msg;
+  if (msg) log(`ERROR: ${msg}`);
 }
 
 function scrollDown() {
@@ -176,19 +205,20 @@ function addLine(role, text) {
 const STATUS = {
   off: "Click the mic to start talking",
   listening: "Listening… just pause when you're done",
-  thinking: "Thinking…",
-  speaking: "Speaking…",
+  thinking: "Thinking… click the mic to interrupt",
+  speaking: "Speaking… click the mic to interrupt",
 };
 
 function setPhase(next) {
+  if (phase !== next) log(`state: ${phase} -> ${next}`);
   phase = next;
   statusEl.textContent = STATUS[next];
   micBtn.classList.toggle("on", conversationOn);
   micBtn.setAttribute("aria-pressed", String(conversationOn));
-  micBtn.setAttribute("aria-label", conversationOn ? "End conversation" : "Start conversation");
+  micBtn.setAttribute("aria-label", conversationOn ? "Interrupt, send or end" : "Start conversation");
 }
 
-// ---------- Speech to text (whisper.cpp) ----------
+// ---------- 1. Speech to text (whisper.cpp) ----------
 
 function toWav(samples) {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
@@ -246,6 +276,8 @@ function sendAudio(frameList) {
   turnOpen = true;
   inFlight++;
   updateView();
+  const sentAt = performance.now();
+  log(`stt: sent ${(samples.length / SAMPLE_RATE).toFixed(1)}s of audio`);
   const request = fetch("/inference", { method: "POST", body: form }).then(async (res) => {
     const data = await res.json().catch(() => ({ error: `Server replied ${res.status}` }));
     if (!res.ok || data.error) throw new Error(data.error || `Server replied ${res.status}`);
@@ -254,7 +286,10 @@ function sendAudio(frameList) {
 
   order = order
     .then(() => request)
-    .then((text) => { if (text) addToTurn(text); })
+    .then((text) => {
+      log(`stt: got "${short(text)}" in ${secondsSince(sentAt)}s`);
+      if (text) addToTurn(text);
+    })
     .catch((err) => {
       showError(err instanceof TypeError
         ? "Can't reach whisper-server. Start it by double-clicking start.bat."
@@ -281,82 +316,68 @@ function checkEndOfTurn() {
   if (quietTotal >= turnPauseFor(turnParts.join(" "))) endTurn();
 }
 
-// You finished: send the whole turn once every piece is transcribed.
+// You finished: wait for the last piece's text, then send the whole turn.
 function endTurn() {
   turnOpen = false;
   setPhase("thinking");
   resetPiece();
-  order = order.then(async () => {
+  const myTurn = ++turnId;
+  const endedAt = performance.now();
+  log(`turn ${myTurn}: you finished talking`);
+
+  // Only collecting your text waits in the transcription queue; the reply runs on its
+  // own, so it never holds up transcribing what you say next.
+  order = order.then(() => {
     const text = turnParts.join(" ").trim();
     turnParts = [];
     userLine = null;
-    if (text) {
-      await streamReply(text);
-      await speechFinished();
-    }
-    // Back to listening for your next turn (unless you ended the conversation).
-    quietTotal = 0;
-    preroll = [];
-    if (conversationOn) setPhase("listening");
-    else setPhase("off");
+    if (myTurn !== turnId) return;
+    if (text) runReply(text, myTurn, endedAt);
+    else backToListening();
   });
 }
 
-// ---------- Text to speech ----------
+async function runReply(text, myTurn, endedAt) {
+  try {
+    await streamReply(text, myTurn, endedAt);
+    await speechFinished(myTurn);
+  } catch (err) {
+    showError(`Something went wrong: ${err.message}`);
+  }
+  log(`turn ${myTurn}: done`);
+  // Back to listening (unless you interrupted or ended the conversation meanwhile).
+  if (myTurn === turnId) backToListening();
+}
+
+function backToListening() {
+  resetPiece();
+  quietTotal = 0;
+  preroll = [];
+  setPhase(conversationOn ? "listening" : "off");
+}
+
+// ---------- 3. Text to speech (OpenAI, streamed) ----------
 //
-// Each sentence is spoken as soon as it streams in, so the assistant starts talking
-// before the whole reply has arrived. Two voices:
-//   browser: the browser's built-in speechSynthesis. Free and instant.
-//   openai:  OpenAI /v1/audio/speech. More natural, costs a little, uses your API key.
-//            Every sentence is requested right away (in parallel) but played in order.
-//            If a request fails, that sentence is read by the browser voice instead.
-//            Note: OpenAI shuts down its /v1/audio/speech models on Jan 6, 2027.
+// Every sentence is sent to OpenAI as soon as it's complete (requests run in parallel),
+// and one simple loop plays them strictly in order. Audio arrives as raw PCM and each
+// chunk is scheduled back to back on a Web Audio clock, so playback starts while the
+// rest is still arriving and there are no gaps between sentences.
 
-const OPENAI_TTS_URL = "https://api.openai.com/v1/audio/speech";
-const OPENAI_TTS_MODEL = "gpt-4o-mini-tts";
-const OPENAI_TTS_VOICE = "marin";
-const OPENAI_TTS_INSTRUCTIONS =
-  "Speak warmly and naturally, like a friendly Indian assistant, at a relaxed conversational pace. " +
-  "The text may be Hinglish (Hindi written in English letters): pronounce those Hindi words the way a native Hindi speaker would.";
+let speechQueue = [];          // [{ sentence, response, myTurn }] waiting to be played
+let speechLoopRunning = false;
+let ttsAbort = null;           // cancels every voice request of the current reply
+let ttsCtx = null;             // audio output, created on the mic click (browsers require a click)
+let playhead = 0;              // audio-clock time when the scheduled audio ends
+const activeSources = new Set();
+let firstSoundAt = null;       // records when the voice actually started (for the timing line)
 
-let ttsGeneration = 0;             // bumped to cancel everything that's queued
-let playChain = Promise.resolve(); // speech plays one sentence after another
-let currentAudio = null;
-let openAIVoiceFailed = false;     // after one failure, stop retrying for this reply
-
-let browserVoices = [];
-function loadVoices() { browserVoices = speechSynthesis.getVoices(); }
-if ("speechSynthesis" in window) {
-  loadVoices();
-  speechSynthesis.onvoiceschanged = loadVoices;
+function getTtsContext() {
+  if (!ttsCtx || ttsCtx.state === "closed") ttsCtx = new AudioContext({ sampleRate: OPENAI_TTS_RATE });
+  return ttsCtx;
 }
 
-// Prefer natural-sounding voices (Edge "Online (Natural)", Chrome "Google …").
-function pickVoice(langPrefix) {
-  const matches = browserVoices.filter((v) => v.lang.replace("_", "-").toLowerCase().startsWith(langPrefix));
-  return matches.find((v) => /natural|online|google/i.test(v.name)) || matches[0];
-}
-
-// Speaks one sentence with the browser voice; resolves when it has finished.
-function browserSay(sentence, generation) {
-  return new Promise((done) => {
-    if (!("speechSynthesis" in window) || generation !== ttsGeneration) return done();
-    const isHindiScript = /[ऀ-ॿ]/.test(sentence);
-    // An Indian English voice reads Roman-letter Hinglish far better than a US voice.
-    const voice = isHindiScript ? pickVoice("hi") : pickVoice("en-in") || pickVoice("en");
-    const utterance = new SpeechSynthesisUtterance(sentence);
-    if (voice) {
-      utterance.voice = voice;
-      utterance.lang = voice.lang;
-    } else {
-      utterance.lang = isHindiScript ? "hi-IN" : "en-IN";
-    }
-    utterance.onend = utterance.onerror = () => done();
-    speechSynthesis.speak(utterance);
-  });
-}
-
-function fetchOpenAIClip(sentence) {
+function requestSpeech(sentence) {
+  ttsAbort ??= new AbortController();
   return fetch(OPENAI_TTS_URL, {
     method: "POST",
     headers: {
@@ -368,69 +389,110 @@ function fetchOpenAIClip(sentence) {
       voice: OPENAI_TTS_VOICE,
       input: sentence,
       instructions: OPENAI_TTS_INSTRUCTIONS,
-      response_format: "wav", // OpenAI recommends wav/pcm for the fastest response
+      response_format: "pcm", // raw audio: no decoding needed, plays as it arrives
     }),
-  }).then(async (res) => {
-    if (!res.ok) throw new Error(await readError(res));
-    return URL.createObjectURL(await res.blob());
+    signal: ttsAbort.signal,
   });
 }
 
-function playClip(url) {
-  return new Promise((done) => {
-    const audio = new Audio(url);
-    currentAudio = audio;
-    audio.onended = audio.onpause = audio.onerror = done;
-    audio.play().catch(done);
-  }).finally(() => {
-    currentAudio = null;
-    URL.revokeObjectURL(url);
-  });
+// Called for each sentence (or first clause), in order, while the reply streams.
+function speak(sentence, myTurn) {
+  if (myTurn !== turnId) return;
+  log(`tts: requesting "${short(sentence)}"`);
+  const response = requestSpeech(sentence);
+  response.catch(() => {}); // errors are handled when the loop reaches this sentence
+  speechQueue.push({ sentence, response, myTurn, requestedAt: performance.now() });
+  if (!speechLoopRunning) runSpeechLoop();
 }
 
-// Called once per sentence (or first clause), in order, while the reply streams.
-function speak(sentence, generation) {
-  if (generation !== ttsGeneration || voiceSel.value === "off") return;
-  if (phase === "thinking") setPhase("speaking");
-
-  const useOpenAI = voiceSel.value === "openai" && !openAIVoiceFailed;
-  // Start the OpenAI request now, in parallel with whatever is playing.
-  const clip = useOpenAI ? fetchOpenAIClip(sentence) : null;
-  clip?.catch(() => {}); // handled below; avoid "unhandled rejection" noise
-
-  playChain = playChain.then(async () => {
-    if (generation !== ttsGeneration) return;
-    if (!clip) return browserSay(sentence, generation);
-    try {
-      const url = await clip;
-      if (generation !== ttsGeneration) return URL.revokeObjectURL(url);
-      await playClip(url);
-    } catch (err) {
-      openAIVoiceFailed = true;
-      showError(`OpenAI voice failed, using the browser voice instead: ${err.message}`);
-      await browserSay(sentence, generation);
+async function runSpeechLoop() {
+  speechLoopRunning = true;
+  try {
+    while (speechQueue.length) {
+      const item = speechQueue.shift();
+      if (item.myTurn !== turnId) continue;
+      try {
+        await playSentence(item);
+      } catch (err) {
+        if (err.name !== "AbortError") showError(`OpenAI voice error: ${err.message}`);
+      }
     }
-  });
+  } finally {
+    speechLoopRunning = false;
+  }
 }
 
-async function speechFinished() {
-  let chain;
-  do { chain = playChain; await chain; } while (chain !== playChain); // wait for late additions
+// Schedules one sentence's audio as it streams in. Returns once it's all scheduled
+// (the audio itself keeps playing; the next sentence is scheduled right after it).
+async function playSentence(item) {
+  const ac = getTtsContext();
+  if (ac.state !== "running") await Promise.race([ac.resume(), sleep(300)]);
+
+  const res = await item.response;
+  if (!res.ok) throw new Error(await readError(res));
+  const reader = res.body.getReader();
+  let leftover = null; // an odd trailing byte from the previous chunk
+  let first = true;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (item.myTurn !== turnId) { reader.cancel(); return; }
+
+    let bytes = value;
+    if (leftover) {
+      bytes = new Uint8Array(leftover.length + value.length);
+      bytes.set(leftover);
+      bytes.set(value, leftover.length);
+    }
+    const even = bytes.length - (bytes.length % 2);
+    leftover = even < bytes.length ? bytes.slice(even) : null;
+    if (!even) continue;
+
+    const pcm = new Int16Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + even));
+    const buffer = ac.createBuffer(1, pcm.length, OPENAI_TTS_RATE);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
+
+    const source = ac.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ac.destination);
+    playhead = Math.max(playhead, ac.currentTime + 0.03);
+    source.start(playhead);
+    playhead += buffer.duration;
+    activeSources.add(source);
+    source.onended = () => activeSources.delete(source);
+
+    if (first) {
+      first = false;
+      log(`tts: first audio of "${short(item.sentence)}" after ${secondsSince(item.requestedAt)}s`);
+      if (phase === "thinking") setPhase("speaking");
+      firstSoundAt?.();
+    }
+  }
 }
 
-// Stop talking immediately and forget anything still queued.
+// Resolves when every sentence has been played. Each wait has a cap, so it can never hang.
+async function speechFinished(myTurn) {
+  const deadline = performance.now() + 60000;
+  while ((speechLoopRunning || speechQueue.length) && myTurn === turnId && performance.now() < deadline) {
+    await sleep(50);
+  }
+  if (myTurn !== turnId || !ttsCtx || ttsCtx.state !== "running") return;
+  const remaining = playhead - ttsCtx.currentTime;
+  if (remaining > 0) await sleep(Math.min(remaining * 1000 + 100, 30000));
+}
+
+// Stop talking immediately and cancel everything in progress.
 function stopSpeaking() {
-  ttsGeneration++;
-  if ("speechSynthesis" in window) speechSynthesis.cancel();
-  currentAudio?.pause();
-  currentAudio = null;
-  playChain = Promise.resolve();
+  chatAbort?.abort();
+  ttsAbort?.abort();
+  ttsAbort = null;
+  speechQueue = [];
+  for (const source of activeSources) { try { source.stop(); } catch {} }
+  activeSources.clear();
+  playhead = 0;
 }
-
-voiceSel.addEventListener("change", () => {
-  openAIVoiceFailed = false;
-  stopSpeaking();
-});
 
 // Collects streamed text and calls onSentence each time a sentence is complete.
 // To start speaking sooner, the FIRST chunk may end at a comma once it's long enough.
@@ -458,9 +520,12 @@ function createSentenceSplitter(onSentence) {
   };
 }
 
-// ---------- Text to text (OpenAI, streamed) ----------
+// ---------- 2. Text to text (OpenAI, streamed) ----------
+
+let chatAbort = null; // cancels the reply when you interrupt
 
 function postChat(body) {
+  chatAbort = new AbortController();
   return fetch(OPENAI_URL, {
     method: "POST",
     headers: {
@@ -468,6 +533,7 @@ function postChat(body) {
       Authorization: `Bearer ${keyInput.value.trim()}`,
     },
     body: JSON.stringify(body),
+    signal: chatAbort.signal,
   });
 }
 
@@ -476,7 +542,7 @@ async function readError(res) {
   try { return JSON.parse(raw).error?.message || raw; } catch { return raw || `HTTP ${res.status}`; }
 }
 
-async function streamReply(userText) {
+async function streamReply(userText, myTurn, endedAt) {
   if (!keyInput.value.trim()) {
     showError("Add your OpenAI API key at the top of the page to get replies.");
     return;
@@ -485,16 +551,34 @@ async function streamReply(userText) {
   const userMessage = { role: "user", content: userText };
   history.push(userMessage);
   const replyLine = addLine("assistant", "");
+  const timing = document.createElement("span");
+  timing.className = "timing";
+
+  // Show how long you waited, so delays are easy to spot.
+  let textAfter = null, voiceAfter = null;
+  const showTiming = () => {
+    const parts = [];
+    if (textAfter) parts.push(`text after ${textAfter} s`);
+    if (voiceAfter) parts.push(`voice after ${voiceAfter} s`);
+    timing.textContent = parts.join(", ");
+  };
+  firstSoundAt = () => {
+    if (voiceAfter || myTurn !== turnId) return;
+    voiceAfter = secondsSince(endedAt);
+    showTiming();
+  };
+
+  ttsAbort = new AbortController(); // fresh for this reply's voice requests
+  const sentences = createSentenceSplitter((sentence) => speak(sentence, myTurn));
   const body = {
     model: OPENAI_MODEL,
     messages: [{ role: "system", content: SYSTEM_PROMPT }, ...history],
     stream: true,
     max_tokens: MAX_REPLY_TOKENS,
   };
-  openAIVoiceFailed = false;
-  const generation = ttsGeneration;
-  const sentences = createSentenceSplitter((sentence) => speak(sentence, generation));
 
+  log(`llm: sending "${short(userText)}" (${history.length} messages in history)`);
+  let reply = "";
   try {
     const res = await postChat(body);
     if (!res.ok) throw new Error(await readError(res));
@@ -502,7 +586,6 @@ async function streamReply(userText) {
     // The reply arrives as server-sent events: lines like `data: {...}`, ending with `data: [DONE]`.
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
-    let reply = "";
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -515,20 +598,31 @@ async function streamReply(userText) {
         const data = trimmed.slice(5).trim();
         if (data === "[DONE]") continue;
         const delta = JSON.parse(data).choices?.[0]?.delta?.content;
-        if (delta) {
-          reply += delta;
-          replyLine.textContent = reply;   // show words live
-          sentences.push(delta);           // speak each sentence as soon as it's complete
-          scrollDown();
+        if (!delta) continue;
+        if (!textAfter) {
+          textAfter = secondsSince(endedAt);
+          showTiming();
+          log(`llm: first words after ${textAfter}s`);
         }
+        reply += delta;
+        replyLine.textContent = reply;   // show words live
+        replyLine.appendChild(timing);
+        sentences.push(delta);           // speak each sentence as soon as it's complete
+        scrollDown();
       }
     }
     sentences.flush(); // speak whatever is left after the last full stop
+    log(`llm: reply complete (${reply.length} characters)`);
     history.push({ role: "assistant", content: reply });
   } catch (err) {
+    if (err.name === "AbortError" && reply && myTurn === turnId) {
+      // You interrupted: keep the part that was already said, so the history stays honest.
+      history.push({ role: "assistant", content: reply });
+      return;
+    }
     replyLine.remove();
     history.splice(history.indexOf(userMessage), 1); // forget the unanswered message
-    showError(`OpenAI error: ${err.message}`);
+    if (err.name !== "AbortError") showError(`OpenAI error: ${err.message}`);
   }
 }
 
@@ -632,22 +726,39 @@ function stopMic() {
 micBtn.addEventListener("click", async () => {
   showError("");
 
-  if (conversationOn) {
-    // End the conversation: stop talking and listening right away.
-    conversationOn = false;
+  // Assistant is thinking or speaking: interrupt it and listen to you.
+  if (conversationOn && (phase === "thinking" || phase === "speaking")) {
+    log("you interrupted");
+    turnId++;            // cancels the reply in progress
     stopSpeaking();
-    if (speaking) finishPiece();
-    stopMic();
-    if (turnOpen) endTurn(); // still answer what you said before clicking
-    else if (phase === "listening") setPhase("off");
-    else setPhase(phase);    // refresh the button; goes to "off" once the reply finishes
+    backToListening();
     return;
   }
 
+  // You're mid-turn: send what you've said right away.
+  if (conversationOn && (turnOpen || speaking)) {
+    log("you clicked send");
+    if (speaking) finishPiece();
+    endTurn();
+    return;
+  }
+
+  // Listening and nothing said yet: end the conversation.
+  if (conversationOn) {
+    log("conversation ended");
+    conversationOn = false;
+    stopSpeaking();
+    stopMic();
+    setPhase("off");
+    return;
+  }
+
+  // Start the conversation. Creating the audio output here, inside the click,
+  // lets the browser play the assistant's voice without an autoplay block.
+  log("conversation started");
   conversationOn = true;
-  resetPiece();
-  quietTotal = 0;
-  setPhase("listening");
+  getTtsContext().resume();
+  backToListening();
   try {
     await startMic();
   } catch (err) {
@@ -661,18 +772,22 @@ micBtn.addEventListener("click", async () => {
 });
 
 document.getElementById("clear").addEventListener("click", () => {
+  turnId++;
   stopSpeaking();
   history.length = 0;
   turnParts = [];
   userLine = null;
+  turnOpen = false;
   linesEl.replaceChildren();
   showError("");
   updateView();
+  if (phase === "thinking" || phase === "speaking") backToListening();
+  log("new conversation");
 });
 
 document.getElementById("copy").addEventListener("click", async (e) => {
   const text = [...linesEl.children]
-    .map((p) => `${p.classList.contains("assistant") ? "Assistant" : "You"}: ${p.textContent}`)
+    .map((p) => `${p.classList.contains("assistant") ? "Assistant" : "You"}: ${p.firstChild?.textContent ?? ""}`)
     .join("\n");
   if (!text) return;
   await navigator.clipboard.writeText(text);

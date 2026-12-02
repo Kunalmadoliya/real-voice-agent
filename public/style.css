@@ -59,6 +59,15 @@ body { margin: 0; min-height: 100vh; }
 }
 .line.assistant:empty::before { content: "…"; color: var(--muted); }
 
+/* How long the reply took to start, shown after each answer */
+.timing {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.timing:empty { display: none; }
+
 .key {
   display: flex;
   align-items: center;
@@ -152,6 +161,23 @@ button:focus-visible, select:focus-visible {
   border-radius: 10px;
   background: #fde8e8;
   color: #9b1c1f;
+}
+
+.note { margin: 0; font-size: 0.85rem; color: var(--muted); }
+
+/* Step-by-step record of what the pipeline did, for finding delays and stalls */
+.log { font-size: 0.85rem; color: var(--muted); }
+.log summary { cursor: pointer; }
+.log pre {
+  margin: 8px 0 0;
+  padding: 12px;
+  max-height: 240px;
+  overflow: auto;
+  background: var(--paper);
+  border-radius: 10px;
+  white-space: pre-wrap;
+  font-size: 0.8rem;
+  line-height: 1.5;
 }
 
 @media (prefers-reduced-motion: reduce) {
